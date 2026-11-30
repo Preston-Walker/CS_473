@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A simple, interactive overview of clustering: why we cluster, how to judge a clustering (purity, Rand index, mutual information), and how hierarchical agglomerative clustering works, with a worked example. Companion to Murphy, Probabilistic Machine Learning, sections 21.1-21.2.">
+  <title>Grouping Without Labels</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="hac.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the walkthrough</a>
+<header class="topbar wrap">
+  <span class="brand">FIELD NOTES <span class="muted">/ machine learning</span></span>
+  <span class="chapter">MURPHY · §21.1–21.2</span>
+</header>
+
+<main id="main">
+<section class="hero wrap">
+  <div>
+    <p class="eyebrow">CLUSTERING</p>
+    <h1>Grouping<br>without labels</h1>
+    <p class="lede">Clustering sorts data into groups of similar items when nobody has told us what the groups are.</p>
+    <p>There are no right answers to learn from, only the data and a notion of <em>distance</em>. <span class="c-green">Hierarchical agglomerative clustering</span> (HAC) is the simplest way to do it: start with every point on its own, then keep joining the two closest groups until everything is one group. The record of those joins is a tree, called a <strong>dendrogram</strong>.</p>
+    <p class="hero-note">Every figure on this page runs in your browser on small synthetic datasets. Notation follows Murphy: N data points, a dissimilarity d<sub>ij</sub> ≥ 0 between points i and j, and K clusters.</p>
+  </div>
+  <figure class="hero-art">
+    <canvas id="heroCanvas" height="330" aria-label="Animated scatter plot. Grey points are joined one link at a time, shortest links first, until three coloured groups appear."></canvas>
+    <figcaption class="hero-cap"><span>shortest links are added first; colours show the groups that form</span><button class="btn ghost small" id="heroReplay" type="button">Replay</button></figcaption>
+  </figure>
+</section>
+
+<nav class="lesson-nav" aria-label="Sections">
+  <div class="wrap">
+    <a href="#why">1 · Why cluster?</a>
+    <a href="#judge">2 · Judging a clustering</a>
+    <a href="#algo">3 · The algorithm</a>
+    <a href="#worked">4 · Worked example</a>
+    <a href="#lab">5 · Try it</a>
+    <a href="#check">6 · Self-check</a>
+  </div>
+</nav>
+
+<!-- 1 -->
+<section class="lesson wrap" id="why">
+  <div class="section-head">
+    <span class="eyebrow">1 · WHY CLUSTER?  (§21.1)</span>
+    <h2>Finding structure nobody labelled</h2>
+    <p>Clustering is <strong>unsupervised learning</strong>: we have inputs <b>x</b><sub>n</sub> but no labels y<sub>n</sub>. Labels are often expensive, unknown, or don't exist yet. Grouping similar items is still useful for three broad reasons.</p>
+  </div>
+  <div class="grid three">
+    <article class="kind-card k-green">
+      <span class="mini-label">EXPLORE</span>
+      <h3>See what's there</h3>
+      <p>Which genes switch on together? Which customers buy alike? Which news stories cover the same event? Clusters give a first, rough map of a dataset you don't understand yet. Murphy's example groups yeast genes by how their activity changes over time.</p>
+    </article>
+    <article class="kind-card k-violet">
+      <span class="mini-label">SUMMARISE</span>
+      <h3>Compress</h3>
+      <p>Replace thousands of items with a handful of representative groups: colours in an image palette, document topics, or "typical" shopper profiles. You can reason about 10 groups in a way you can't reason about 10,000 rows.</p>
+    </article>
+    <article class="kind-card k-amber">
+      <span class="mini-label">PREPARE</span>
+      <h3>Feed other models</h3>
+      <p>Cluster IDs make good features, help pick a few examples to label first (semi-supervised learning), and flag points that don't belong anywhere as possible outliers.</p>
+    </article>
+  </div>
+  <div class="note-box" style="margin-top:24px">
+    <p><strong>Two kinds of input.</strong> <em>Similarity-based</em> clustering starts from an N×N matrix of dissimilarities d<sub>ij</sub>, so it works for anything you can compare (strings, graphs, images). <em>Feature-based</em> clustering starts from an N×D feature matrix. HAC (§21.2) is similarity-based: it only ever looks at distances, never at the features themselves.</p>
+  </div>
+</section>
+
+<!-- 2 -->
+<section class="lesson wrap" id="judge">
+  <div class="section-head">
+    <span class="eyebrow">2 · JUDGING A CLUSTERING  (§21.1.1)</span>
+    <h2>How do you grade an answer with no answer key?</h2>
+    <p>Without labels there is no test error. One option is to judge clusters by how useful they are for some later task. Another, used here, is to borrow a labelled dataset, hide the labels, cluster, and then compare the clusters to the hidden classes. Murphy gives three scores, all computed on the small example below: 17 points in three classes (<span class="c-k1">×</span>, <span class="c-k2">○</span>, <span class="c-k3">◇</span>) placed in three clusters.</p>
+  </div>
+  <div class="lab">
+    <div class="lab-top">
+      <div><span class="pill">LAB A</span><h3>Grade the clustering</h3></div>
+      <button class="btn ghost small" id="metricReset" type="button">Reset to the book's example</button>
+    </div>
+    <div class="forest-grid">
+      <figure class="plot">
+        <canvas id="metricCanvas" class="click" height="300" aria-label="Three rounded boxes, the clusters, each holding symbols for the true classes. Click a symbol to move it to the next cluster."></canvas>
+        <figcaption>Each box is a cluster; each symbol's shape and colour is its hidden true class. <strong>Click a symbol</strong> to move it into the next cluster and watch the scores change.</figcaption>
+      </figure>
+      <div>
+        <p class="panel-h">Counts: clusters (rows) × classes (columns). The largest count in each row is highlighted.</p>
+        <table class="ctab" id="ctab"></table>
+        <div class="stats">
+          <div><span>Purity</span><b id="mPur">–</b></div>
+          <div><span>Rand index</span><b id="mRand">–</b></div>
+          <div><span>Normalised mutual information</span><b id="mNmi">–</b></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid three">
+    <div class="eq-card">
+      <span class="eq-ref">PURITY</span>
+      <p class="math sm">Purity = <span class="frac"><span>1</span><span>N</span></span> Σ<sub>i</sub> max<sub>j</sub> N<sub>ij</sub></p>
+      <p>Give each cluster the label of its most common class and count how many points that gets right.</p>
+      <p id="purWork" class="fine"></p>
+      <p><strong>Catch:</strong> putting every point in its own cluster scores a perfect 1. Purity rewards too many clusters.</p>
+    </div>
+    <div class="eq-card">
+      <span class="eq-ref">RAND INDEX</span>
+      <p class="math sm">R = <span class="frac"><span>TP + TN</span><span>TP + FP + FN + TN</span></span></p>
+      <p>Look at every <em>pair</em> of points. A pair is a "positive" if the clustering puts them together. It is a <em>true</em> positive if they also share a class.</p>
+      <div class="pairs" id="pairGrid"></div>
+      <p id="randWork" class="fine"></p>
+    </div>
+    <div class="eq-card">
+      <span class="eq-ref">MUTUAL INFORMATION</span>
+      <p class="math sm">NMI = <span class="frac"><span>I(Y; C)</span><span>(H(Y) + H(C)) / 2</span></span></p>
+      <p>How much does knowing a point's cluster C tell you about its class Y? Dividing by the entropies scales it to [0, 1] and, unlike purity, penalises having lots of tiny clusters.</p>
+      <p id="nmiWork" class="fine"></p>
+    </div>
+  </div>
+</section>
+
+<!-- 3 -->
+<section class="lesson wrap" id="algo">
+  <div class="section-head">
+    <span class="eyebrow">3 · THE ALGORITHM  (§21.2.1)</span>
+    <h2>Join the two closest groups. Repeat.</h2>
+    <p>Hierarchical agglomerative clustering is greedy and bottom-up. It needs only the N×N dissimilarity matrix and one decision: how to measure the distance between two <em>groups</em> of points.</p>
+  </div>
+  <div class="grid two">
+    <div class="eq-card">
+      <span class="eq-ref">HAC IN FOUR LINES</span>
+      <ol class="algo">
+        <li>Start with N clusters, one point each.</li>
+        <li>Find the two clusters G and H with the smallest distance d(G, H).</li>
+        <li>Merge them into one cluster, and record the merge at height d(G, H).</li>
+        <li>Update the distances from the new cluster to every other cluster. Stop when one cluster is left; otherwise go to step 2.</li>
+      </ol>
+      <p style="margin-top:14px">That takes N − 1 merges. The recorded heights never decrease (for these three linkages), so the merges stack neatly into a <strong>dendrogram</strong>. To get K clusters, cut the tree horizontally so that K branches cross the cut.</p>
+    </div>
+    <div class="eq-card">
+      <span class="eq-ref">THE ONE CHOICE: LINKAGE</span>
+      <p><strong class="c-green">Single link</strong>: distance between the two <em>closest</em> members.</p>
+      <p class="math sm">d<sub>SL</sub>(G, H) = min<sub>i∈G, j∈H</sub> d<sub>ij</sub></p>
+      <p><strong class="c-amber">Complete link</strong>: distance between the two <em>farthest</em> members.</p>
+      <p class="math sm">d<sub>CL</sub>(G, H) = max<sub>i∈G, j∈H</sub> d<sub>ij</sub></p>
+      <p><strong class="c-violet">Average link</strong>: average over all pairs.</p>
+      <p class="math sm">d<sub>avg</sub>(G, H) = <span class="frac"><span>1</span><span>n<sub>G</sub> n<sub>H</sub></span></span> Σ<sub>i∈G</sub> Σ<sub>j∈H</sub> d<sub>ij</sub></p>
+    </div>
+  </div>
+  <div class="table-scroll" style="margin-top:24px">
+    <table class="compare">
+      <thead><tr><th></th><th>Single link</th><th>Complete link</th><th>Average link</th></tr></thead>
+      <tbody>
+        <tr><th>Two groups are close if…</th><td>any one pair is close</td><td>every pair is close</td><td>pairs are close on average</td></tr>
+        <tr><th>Cluster shapes</th><td>long, stringy, any shape</td><td>compact, round, similar diameter</td><td>in between</td></tr>
+        <tr><th>Failure mode</th><td><strong>chaining</strong>: a thin trail of points glues two separate groups together</td><td>splits a big group to keep diameters small; sensitive to outliers</td><td>depends on the scale of d<sub>ij</sub> (it is not invariant to monotone transforms of distance)</td></tr>
+        <tr><th>Fact worth knowing</th><td>its tree is a minimum spanning tree of the points</td><td>each merge height is the diameter of the new cluster</td><td>the usual default in practice</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="note-box">
+    <p><strong>Cost.</strong> Done naively, each of the N − 1 merges searches an N×N matrix, so O(N³) time; a priority queue brings it to O(N² log N). Memory is O(N²) for the matrix. Fine for thousands of points, not for millions. The update in step 4 never needs the raw points: the new distance comes from the two old ones (min, max, or a size-weighted average).</p>
+  </div>
+</section>
+
+<!-- 4 -->
+<section class="lesson wrap" id="worked">
+  <div class="section-head">
+    <span class="eyebrow">4 · WORKED EXAMPLE</span>
+    <h2>Five points, by hand</h2>
+    <p>Put five points on a number line at <b>A = 0</b>, <b>B = 1</b>, <b>C = 3</b>, <b>D = 8</b>, <b>E = 12</b>, and use d<sub>ij</sub> = |x<sub>i</sub> − x<sub>j</sub>|. Step through the merges. The <span class="c-amber">orange</span> cell is the smallest distance (the next merge); <span class="c-green">green</span> cells were just recomputed by the linkage rule.</p>
+  </div>
+  <div class="lab">
+    <div class="lab-top">
+      <div><span class="pill">LAB B</span><h3 id="walkTitle">Step 0: every point on its own</h3></div>
+      <div class="seg" role="group" aria-label="Linkage" id="walkLink">
+        <button type="button" data-v="single" class="on">Single</button>
+        <button type="button" data-v="complete">Complete</button>
+        <button type="button" data-v="average">Average</button>
+      </div>
+    </div>
+    <div class="step-ctrls">
+      <button class="btn ghost small" id="walkPrev" type="button">← Back</button>
+      <button class="btn small" id="walkNext" type="button">Next merge →</button>
+      <span class="fine" id="walkCount"></span>
+    </div>
+    <div class="grid two">
+      <div>
+        <figure class="plot"><canvas id="walkLine" height="110" aria-label="Number line with points A to E; brackets show the current clusters."></canvas></figure>
+        <p class="panel-h">Distance matrix between current clusters</p>
+        <div class="table-scroll"><table class="dmat" id="walkMat"></table></div>
+        <div class="readout" id="walkText" aria-live="polite"></div>
+      </div>
+      <div>
+        <figure class="plot"><canvas id="walkDendro" height="300" aria-label="Dendrogram that grows one merge at a time."></canvas>
+          <figcaption>The dendrogram. Each horizontal bar is a merge, drawn at the height where it happened.</figcaption></figure>
+        <ul class="merge-log" id="walkLog"></ul>
+      </div>
+    </div>
+  </div>
+  <div class="note-box">
+    <p><strong>What to notice.</strong> All three linkages build the same tree here, {A, B} → {A, B, C} → {D, E} → everything, but at different heights. The final merge happens at 5 (single: closest pair C–D), 12 (complete: farthest pair A–E) or 8.67 (average of the six cross pairs, 52 / 6). So the same cut can give different answers: a cut at height 2.75 leaves three clusters ({A, B, C}, {D}, {E}) under single or average link, but four under complete link, where C (at distance 3 from A) has not joined yet. Lab C shows that on harder data the trees themselves differ too.</p>
+  </div>
+</section>
+
+<!-- 5 -->
+<section class="lesson wrap" id="lab">
+  <div class="section-head">
+    <span class="eyebrow">5 · TRY IT</span>
+    <h2>Linkage changes the answer</h2>
+    <p>Pick a dataset and a linkage, then choose how many clusters K to cut into. Each dataset has hidden true groups, so the Rand index and NMI from Section 2 tell you how well each linkage recovers them. Click the plot to add points.</p>
+  </div>
+  <div class="lab">
+    <div class="controls">
+      <div class="ctl"><span class="ctl-l">Dataset</span>
+        <div class="seg" role="group" aria-label="Dataset" id="labData">
+          <button type="button" data-v="blobs" class="on">Three blobs</button>
+          <button type="button" data-v="moons">Two moons</button>
+          <button type="button" data-v="bridge">Bridge</button>
+          <button type="button" data-v="uneven">Uneven</button>
+        </div></div>
+      <div class="ctl"><span class="ctl-l">Linkage</span>
+        <div class="seg" role="group" aria-label="Linkage" id="labLink">
+          <button type="button" data-v="single">Single</button>
+          <button type="button" data-v="complete">Complete</button>
+          <button type="button" data-v="average" class="on">Average</button>
+        </div></div>
+      <label>Number of clusters K <b id="labKOut">3</b><input type="range" id="labK" min="1" max="8" value="3"></label>
+    </div>
+    <div class="grid two">
+      <figure class="plot"><canvas id="labScatter" class="click" height="340" aria-label="Scatter plot coloured by cluster. Click to add a point."></canvas>
+        <figcaption>Colours show the K clusters. Click to add a point; it joins the hidden class of its nearest neighbour.</figcaption></figure>
+      <figure class="plot"><canvas id="labDendro" height="340" aria-label="Dendrogram with a dashed horizontal line where the tree is cut."></canvas>
+        <figcaption>The dashed line is the cut that leaves K branches. Branches below it take their cluster's colour.</figcaption></figure>
+    </div>
+    <div class="stats three">
+      <div><span>Rand index vs. true groups</span><b id="labRand">–</b></div>
+      <div><span>NMI vs. true groups</span><b id="labNmi">–</b></div>
+      <div><span>Smallest cluster size</span><b id="labMin">–</b></div>
+    </div>
+    <div class="button-group"><button class="btn ghost small" id="labReset" type="button">Reset points</button></div>
+    <div class="note-box">
+      <p><strong>Things to try</strong></p>
+      <ul>
+        <li><strong>Two moons</strong>, K = 2: only single link follows the curved shapes, because it only needs one short hop at a time.</li>
+        <li><strong>Bridge</strong>, K = 2: now single link fails. The thin trail of points between the blobs lets it chain everything together, and it splits off a lone straggler instead. Complete and average link cut the bridge.</li>
+        <li><strong>Uneven</strong>, K = 3: complete link likes clusters of similar diameter, so it chops the big spread-out group in pieces.</li>
+        <li>Look at the dendrogram for a tall gap between merge heights. A cut through a tall gap is a natural choice of K.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- 6 -->
+<section class="lesson wrap last" id="check">
+  <div class="section-head">
+    <span class="eyebrow">6 · SELF-CHECK</span>
+    <h2>Putting it together</h2>
+  </div>
+  <div class="grid two">
+    <div class="eq-card">
+      <span class="eq-ref">THE SECTION ON ONE CARD</span>
+      <ol class="recap">
+        <li>Clustering groups unlabelled data by similarity: to explore, to summarise, or to prepare data for other models.</li>
+        <li>With hidden labels, grade a clustering with purity (easy, but fooled by many clusters), the Rand index (counts pairs), or NMI (information-based, penalises over-splitting).</li>
+        <li>HAC starts from singletons and repeatedly merges the closest two clusters, N − 1 times, producing a dendrogram.</li>
+        <li>Linkage defines the distance between groups: single (min), complete (max), average (mean).</li>
+        <li>Pick K afterwards by cutting the dendrogram, ideally across a big gap in merge heights.</li>
+      </ol>
+    </div>
+    <div class="eq-card">
+      <span class="eq-ref">STRENGTHS AND LIMITS</span>
+      <ul class="pc">
+        <li class="pro">Needs only pairwise dissimilarities, so it works on any kind of object.</li>
+        <li class="pro">Deterministic, no random starts, and you don't have to choose K in advance: one tree gives every K.</li>
+        <li class="pro">The dendrogram itself is an interpretable picture of the data's structure at all scales.</li>
+        <li class="con">Greedy: a merge is never undone, so an early mistake stays in the tree.</li>
+        <li class="con">O(N²) memory and at least O(N² log N) time, so it does not scale to very large N.</li>
+        <li class="con">There is no objective function being optimised and no probabilistic model, which makes the result hard to judge formally (§21.2.3 points to Bayesian variants).</li>
+      </ul>
+    </div>
+  </div>
+
+  <h3 class="quiz-h">Self-check</h3>
+  <div class="quiz">
+    <details><summary>Why can't you just measure clustering quality with test error?</summary><p>Test error needs true labels to compare against, and clustering is used precisely when there are none. Even when hidden labels exist, cluster numbers are arbitrary (cluster 2 isn't "class 2"), so the scores in Section 2 compare <em>groupings</em> rather than label values.</p></details>
+    <details><summary>A clustering puts every one of the 17 points in its own cluster. What are its purity and Rand index?</summary><p>Purity is 1, since every singleton is trivially pure. For the Rand index, no pair is placed together, so TP = FP = 0 and every pair is either a TN or an FN. FN = 20 + 24 = 44 (all same-class pairs), so R = 92 / 136 ≈ 0.68. Purity looks perfect, Rand does not, and NMI is also well below 1.</p></details>
+    <details><summary>In the worked example, what does the complete-link distance between {A, B, C} and {D, E} equal, and why?</summary><p>12, the distance between the farthest pair, A = 0 and E = 12. Complete link asks "how far apart are the two most distant members?"</p></details>
+    <details><summary>Why does single link follow the two moons but fail on the bridge?</summary><p>Single link joins two groups as soon as <em>any</em> pair of their points is close. Along a moon, neighbouring points are always close, so it walks around the curve. On the bridge, the trail of points gives a series of short hops from one blob to the other, so the blobs get joined early, before the gap that should separate them. This is chaining.</p></details>
+    <details><summary>You run HAC once. How many times must you rerun it to compare K = 2, 3, …, 10?</summary><p>None. The dendrogram already contains every number of clusters; you just cut it at a different height. That is a big practical advantage over K-means (§21.3), which must be rerun for each K.</p></details>
+    <details><summary>Why is the dendrogram's height sequence never decreasing for single, complete and average link?</summary><p>Merging two clusters can only make the new cluster's distance to others at least as large as the merge height just used: a min, max or weighted average of distances that were already ≥ that height. So each new merge happens at or above the previous one, and the tree has no inversions. (Some other linkages, such as centroid linkage, can produce inversions.)</p></details>
+  </div>
+</section>
+</main>
+
+<footer class="foot wrap">Companion to Kevin P. Murphy, <em>Probabilistic Machine Learning: An Introduction</em> (MIT Press, 2022), §21.1–21.2. The 17-point grading example follows the book's Figure 21.1; all other data are synthetic and generated in your browser.</footer>
+</body>
+</html>
