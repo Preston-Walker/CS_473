@@ -1,0 +1,453 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A worked example that follows one café's customer data through the whole clustering process: when to cluster, Gaussian mixtures fit by EM (step by step), K-means as a special case, label switching, choosing K with BIC, mixtures of Bernoullis, and spectral clustering. Companion to Murphy, Probabilistic Machine Learning, sections 21.4-21.5.">
+  <title>One Café, Clustered</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="cluster.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the walkthrough</a>
+<header class="topbar wrap">
+  <span class="brand">FIELD NOTES <span class="muted">/ machine learning</span></span>
+  <span class="chapter">MURPHY · §21.4–21.5</span>
+</header>
+
+<main id="main">
+<section class="hero wrap">
+  <div>
+    <p class="eyebrow">CLUSTERING WITH MODELS AND GRAPHS</p>
+    <h1>One café,<br>clustered</h1>
+    <p class="lede">A single worked example, followed from "what question are we asking?" to "here are the groups and what they mean."</p>
+    <p>A small café has a year of loyalty-card data: when each customer usually arrives, how much they spend, what they order, and where deliveries go. Nobody has labelled the customers. The owner wants to know <em>what kinds of customers there are</em>, so promotions and delivery routes can be planned around them.</p>
+    <p>We'll answer that with the two tools in §21.4–21.5: <span class="c-green">mixture models</span> fit by EM, which describe each group as a probability distribution, and <span class="c-violet">spectral clustering</span>, which cuts a similarity graph into pieces.</p>
+    <p class="hero-note">All figures run in your browser on synthetic data. Notation follows Murphy: N data points <b>x</b><sub>n</sub>, K clusters, hidden cluster labels z<sub>n</sub>, mixing weights π<sub>k</sub>, and responsibilities r<sub>nk</sub>.</p>
+  </div>
+  <figure class="hero-art">
+    <canvas id="heroCanvas" height="340" aria-label="Animated scatter plot of 200 café customers by arrival hour and spend. Three Gaussian ellipses start in poor positions and, one EM iteration at a time, slide into place over three groups of customers."></canvas>
+    <figcaption class="hero-cap"><span id="heroTxt">EM iteration 0</span><button class="btn ghost small" id="heroReplay" type="button">Replay</button></figcaption>
+  </figure>
+</section>
+
+<nav class="lesson-nav" aria-label="Sections">
+  <div class="wrap">
+    <a href="#setup">1 · The setup</a>
+    <a href="#model">2 · The model</a>
+    <a href="#byhand">3 · EM by hand</a>
+    <a href="#full">4 · The full café</a>
+    <a href="#pitfalls">5 · Pitfalls</a>
+    <a href="#choosek">6 · How many groups?</a>
+    <a href="#bernoulli">7 · Baskets</a>
+    <a href="#spectral">8 · Spectral</a>
+    <a href="#check">9 · Recap</a>
+  </div>
+</nav>
+
+<!-- 1 -->
+<section class="lesson wrap" id="setup">
+  <div class="section-head">
+    <span class="eyebrow">1 · THE SETUP: WHEN IS THIS A CLUSTERING PROBLEM?</span>
+    <h2>Start with the question, not the algorithm</h2>
+    <p>The owner's question is "what kinds of customers do I have?" There is no column saying "commuter" or "student", so this isn't classification. The goal is to <em>discover</em> groups, which makes it clustering. Before reaching for a method, it helps to check that clustering really fits.</p>
+  </div>
+  <div class="grid two">
+    <article class="kind-card k-green">
+      <span class="mini-label">CLUSTERING FITS WHEN…</span>
+      <ul class="pc">
+        <li class="pro">There are <strong>no labels</strong>, or the labels you have aren't the groups you care about.</li>
+        <li class="pro">You expect a <strong>small number of distinct types</strong>, and knowing them would change a decision (a promotion, a route, a product line).</li>
+        <li class="pro">There's a sensible notion of <strong>similarity</strong>: customers who arrive at the same time and spend alike really are alike for your purpose.</li>
+        <li class="pro">You want to <strong>assign new items</strong> to the groups later, like a new customer on their third visit.</li>
+      </ul>
+    </article>
+    <article class="kind-card k-amber">
+      <span class="mini-label">…AND DOESN'T WHEN</span>
+      <ul class="pc">
+        <li class="con">You already have labels for the thing you want to predict. Use classification (it uses the labels directly).</li>
+        <li class="con">The data are a <strong>smooth continuum</strong> with no real gaps. Clustering will still return K groups, but they're arbitrary slices. A low-dimensional embedding (Ch. 20) is often more honest.</li>
+        <li class="con">You need a number, not a group (e.g. "how loyal is this customer?"). That's regression or a score.</li>
+        <li class="con">The features don't reflect what matters, so similar feature vectors don't mean similar customers. Fix the features first.</li>
+      </ul>
+    </article>
+  </div>
+
+  <h3 class="sub-h">Which clustering tool for which data?</h3>
+  <div class="table-scroll">
+    <table class="compare">
+      <thead><tr><th>The café's data</th><th>What it looks like</th><th>Tool from this chapter</th><th>Where on this page</th></tr></thead>
+      <tbody>
+        <tr><th>Arrival hour &amp; average spend</th><td>Continuous features; groups look like (possibly tilted) blobs that overlap a bit</td><td><span class="c-green">Gaussian mixture</span> fit by EM (§21.4.1); K-means as its hard-assignment special case</td><td><a href="#byhand">§3</a>–<a href="#choosek">§6</a></td></tr>
+        <tr><th>What each customer orders</th><td>Binary yes/no features (bought a latte? a salad?)</td><td><span class="c-green">Mixture of Bernoullis</span> (§21.4.2)</td><td><a href="#bernoulli">§7</a></td></tr>
+        <tr><th>Delivery addresses</th><td>Points strung along curved streets; groups are <em>connected</em> rather than blob-shaped</td><td><span class="c-violet">Spectral clustering</span> on a similarity graph (§21.5)</td><td><a href="#spectral">§8</a></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3 class="sub-h">The pipeline we'll follow</h3>
+  <ol class="pipeline">
+    <li><b>Pick features</b><span>and units: arrival hour (24 h clock) and average spend ($).</span></li>
+    <li><b>Pick a model</b><span>a mixture of K Gaussians, one per customer type.</span></li>
+    <li><b>Fit it</b><span>with EM, from several random starts.</span></li>
+    <li><b>Choose K</b><span>by comparing fits with BIC.</span></li>
+    <li><b>Interpret</b><span>read each cluster's mean, spread and size.</span></li>
+    <li><b>Use it</b><span>soft-assign new customers; act on the groups.</span></li>
+  </ol>
+</section>
+
+<!-- 2 -->
+<section class="lesson wrap" id="model">
+  <div class="section-head">
+    <span class="eyebrow">2 · THE MODEL  (§21.4, §21.4.1)</span>
+    <h2>Pretend each customer was generated by a hidden "type"</h2>
+    <p>A mixture model clusters by telling a story about how the data were made. For each customer <i>n</i>, nature first picks a hidden type z<sub>n</sub> ∈ {1,…,K} with probabilities π<sub>1</sub>,…,π<sub>K</sub>. Then it draws that customer's features from the type's own distribution. For the café, each type is a 2-D Gaussian with its own centre and shape.</p>
+  </div>
+  <div class="grid two">
+    <div class="eq-card">
+      <span class="eq-ref">GAUSSIAN MIXTURE MODEL</span>
+      <div class="math">p(z<sub>n</sub> = k) = π<sub>k</sub>
+        <span class="under">pick a type (a categorical draw)</span></div>
+      <div class="math">p(<b>x</b><sub>n</sub> | z<sub>n</sub> = k) = 𝒩(<b>x</b><sub>n</sub> | <b>μ</b><sub>k</sub>, <b>Σ</b><sub>k</sub>)
+        <span class="under">draw features from that type's Gaussian</span></div>
+      <div class="math">p(<b>x</b><sub>n</sub>) = Σ<sub>k</sub> π<sub>k</sub> 𝒩(<b>x</b><sub>n</sub> | <b>μ</b><sub>k</sub>, <b>Σ</b><sub>k</sub>)
+        <span class="under">we never see z<sub>n</sub>, so we sum it out</span></div>
+      <p>Clustering then means running the story backwards. Given a customer <b>x</b><sub>n</sub>, which type probably produced them? Bayes' rule gives the <strong>responsibility</strong> of cluster k for point n:</p>
+      <div class="math">r<sub>nk</sub> = p(z<sub>n</sub> = k | <b>x</b><sub>n</sub>, θ) = <span class="frac"><span>π<sub>k</sub> 𝒩(<b>x</b><sub>n</sub> | <b>μ</b><sub>k</sub>, <b>Σ</b><sub>k</sub>)</span><span>Σ<sub>k′</sub> π<sub>k′</sub> 𝒩(<b>x</b><sub>n</sub> | <b>μ</b><sub>k′</sub>, <b>Σ</b><sub>k′</sub>)</span></span></div>
+      <p>This is a <em>soft</em> assignment: r<sub>n1</sub> + … + r<sub>nK</sub> = 1. A customer halfway between two groups can be 50/50, and that uncertainty is useful information. For a hard label, take the argmax.</p>
+    </div>
+    <div class="lab small">
+      <div class="lab-top"><div><span class="pill">TRY IT</span><h3>Run the story forwards</h3></div>
+        <div class="button-group"><button class="btn" id="genOne" type="button">Generate a customer</button><button class="btn ghost" id="genMany" type="button">+50</button><button class="btn ghost" id="genClear" type="button">Clear</button></div></div>
+      <figure class="plot"><canvas id="genCanvas" height="300" aria-label="Scatter plot of arrival hour against spend with three Gaussian ellipses. Generated customers appear as dots coloured by their hidden type."></canvas></figure>
+      <p class="readout" id="genTxt">Press <b>Generate</b>: we roll for a type, then sample a customer from that type's Gaussian.</p>
+      <div class="legend" id="genLegend"></div>
+    </div>
+  </div>
+  <div class="note-box">
+    <p><strong>Why a model instead of just "close points go together"?</strong> A probabilistic model gives you (1) soft assignments with honest uncertainty, (2) a likelihood you can use to compare models and choose K, (3) clusters with different sizes, shapes and orientations, and (4) a recipe for assigning brand-new customers. The cost is that you must pick a distribution family for each cluster, and the fitting problem has local optima.</p>
+  </div>
+</section>
+
+<!-- 3 -->
+<section class="lesson wrap" id="byhand">
+  <div class="section-head">
+    <span class="eyebrow">3 · EM BY HAND  (§21.4.1, PIPELINE STEP 3)</span>
+    <h2>Ten customers, two clusters, every number shown</h2>
+    <p>We can't maximise the log-likelihood Σ<sub>n</sub> log Σ<sub>k</sub> π<sub>k</sub> 𝒩(<b>x</b><sub>n</sub>|<b>μ</b><sub>k</sub>,<b>Σ</b><sub>k</sub>) in closed form, because of the sum inside the log. <strong>Expectation–Maximisation</strong> breaks the circularity. If we knew the responsibilities, fitting each Gaussian would be easy (weighted means). If we knew the Gaussians, computing responsibilities would be easy (Bayes' rule). So EM alternates between the two, and each round is guaranteed not to decrease the likelihood.</p>
+  </div>
+
+  <div class="grid two tight">
+    <div class="eq-card">
+      <span class="eq-ref">E-STEP: WHO BELONGS WHERE?</span>
+      <div class="math sm">r<sub>nk</sub> ∝ π<sub>k</sub> 𝒩(<b>x</b><sub>n</sub> | <b>μ</b><sub>k</sub>, <b>Σ</b><sub>k</sub>), normalised over k</div>
+      <p>Hold the parameters fixed and compute each point's responsibilities.</p>
+    </div>
+    <div class="eq-card">
+      <span class="eq-ref">M-STEP: REFIT EACH CLUSTER</span>
+      <div class="math sm">N<sub>k</sub> = Σ<sub>n</sub> r<sub>nk</sub> &nbsp;·&nbsp; π<sub>k</sub> = N<sub>k</sub>/N &nbsp;·&nbsp; <b>μ</b><sub>k</sub> = <span class="frac"><span>Σ<sub>n</sub> r<sub>nk</sub><b>x</b><sub>n</sub></span><span>N<sub>k</sub></span></span></div>
+      <div class="math sm"><b>Σ</b><sub>k</sub> = <span class="frac"><span>Σ<sub>n</sub> r<sub>nk</sub>(<b>x</b><sub>n</sub>−<b>μ</b><sub>k</sub>)(<b>x</b><sub>n</sub>−<b>μ</b><sub>k</sub>)<sup>T</sup></span><span>N<sub>k</sub></span></span></div>
+      <p>Hold responsibilities fixed and refit each cluster as a <em>weighted</em> Gaussian. N<sub>k</sub> is the "effective number" of points in cluster k.</p>
+    </div>
+  </div>
+
+  <div class="lab" style="margin-top:24px">
+    <div class="lab-top">
+      <div><span class="pill">WORKED EXAMPLE</span><h3>Customers A–J: step through EM</h3></div>
+    </div>
+    <ol class="stepper" id="emSteps"></ol>
+    <h4 class="step-title" id="emTitle"></h4>
+    <p id="emNarr"></p>
+    <div class="forest-grid em-grid">
+      <div>
+        <figure class="plot"><canvas id="emCanvas" height="340" aria-label="Scatter plot of the ten customers A to J with two Gaussian ellipses for the current EM iteration. Points are coloured by their responsibilities."></canvas>
+        <figcaption>Ellipses show 1 and 2 standard deviations of each Gaussian. Each point's colour blends <span class="c-k1">cluster 1</span> and <span class="c-k2">cluster 2</span> by its responsibilities. Faint arrows show where the means move in this M-step.</figcaption></figure>
+        <figure class="plot"><canvas id="emLL" height="130" aria-label="Line chart of the log-likelihood across EM iterations. It rises and levels off."></canvas>
+        <figcaption>Log-likelihood log p(𝒟 | θ) after each iteration. It never goes down.</figcaption></figure>
+      </div>
+      <div>
+        <p class="panel-h">E-step with the current θ</p>
+        <div class="table-scroll"><table class="ctab compact" id="emTable"></table></div>
+        <p class="panel-h">M-step: the new θ</p>
+        <div id="emM"></div>
+      </div>
+    </div>
+    <div class="note-box" id="emF"></div>
+  </div>
+  <div class="note-box">
+    <p><strong>What just happened, in words.</strong> We started by guessing that customer A and customer J were typical of two groups. The morning regulars A–E were obviously cluster 1 and G–J cluster 2, but customer F (11:30, $7.50) was genuinely in between. Each iteration, the clusters reshaped themselves around the points they owned. As cluster 1 tightened around the early arrivals and cluster 2 spread out over the afternoon crowd, F's responsibility drifted from about 56% to near-certain membership in cluster 1. EM converges in a handful of iterations here; the log-likelihood flattens and the parameters stop changing.</p>
+  </div>
+</section>
+
+<!-- 4 -->
+<section class="lesson wrap" id="full">
+  <div class="section-head">
+    <span class="eyebrow">4 · THE FULL CAFÉ  (§21.4.1.1, PIPELINE STEPS 3 &amp; 5)</span>
+    <h2>200 customers, three types, and the K-means connection</h2>
+    <p>Now the whole loyalty-card file. Behind the scenes there are three types: early <span class="c-k1">commuters</span> (quick, cheap), a <span class="c-k2">lunch crowd</span> (higher spend), and <span class="c-k3">afternoon studiers</span> whose spend grows the later they stay (a tilted cluster). EM doesn't know any of this.</p>
+  </div>
+  <div class="lab">
+    <div class="lab-top">
+      <div><span class="pill">TRY IT</span><h3>Fit a 3-component GMM</h3></div>
+      <div class="button-group">
+        <button class="btn" id="fullStep" type="button">EM step</button>
+        <button class="btn ghost" id="fullPlay" type="button" aria-pressed="false">Play</button>
+        <button class="btn ghost" id="fullReset" type="button">New random start</button>
+      </div>
+    </div>
+    <div class="forest-grid">
+      <figure class="plot"><canvas id="fullCanvas" height="380" class="click" aria-label="Scatter of 200 customers with three Gaussian ellipses. Click anywhere to place a new customer and see their responsibilities."></canvas>
+      <figcaption>Click anywhere to add a <strong>new customer</strong> (pipeline step 6) and read off their soft assignment. Background shading shows the argmax region of each cluster.</figcaption></figure>
+      <div>
+        <div class="stats" id="fullStats"></div>
+        <p class="panel-h">What each cluster means (pipeline step 5)</p>
+        <div id="fullInterp"></div>
+        <div class="note-box" id="fullNew"><p>Click the plot to drop in a new customer.</p></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid two" style="margin-top:8px">
+    <div class="eq-card">
+      <span class="eq-ref">K-MEANS IS A SPECIAL CASE OF EM  (§21.4.1.1)</span>
+      <p>Make three simplifying assumptions: every cluster is a round Gaussian <b>Σ</b><sub>k</sub> = σ²<b>I</b>, every π<sub>k</sub> = 1/K, and σ² is tiny. Then</p>
+      <div class="math sm">r<sub>nk</sub> ∝ exp(−‖<b>x</b><sub>n</sub> − <b>μ</b><sub>k</sub>‖² / 2σ²)</div>
+      <p>As σ → 0 the closest centre's term dominates all the others, so r<sub>nk</sub> becomes 1 for the nearest centre and 0 elsewhere. That's the K-means assignment step. The M-step mean with 0/1 weights is the K-means centroid update. So <strong>K-means is "hard EM" for a GMM with equal, spherical clusters</strong>. That's why it struggles with tilted, stretched or unequal-sized groups: it can only draw straight boundaries halfway between centres.</p>
+    </div>
+    <div class="lab small">
+      <div class="lab-top"><div><span class="pill">TRY IT</span><h3>Shrink σ and watch assignments harden</h3></div></div>
+      <div class="controls"><label>Shared spherical variance σ² (in standardised units) <b id="sigOut"></b><input type="range" id="sigSlider" min="0" max="100" value="70"></label></div>
+      <figure class="plot"><canvas id="sigCanvas" height="250" aria-label="Scatter of customers coloured by responsibilities under a spherical, equal-weight Gaussian model. As the variance shrinks, colours become pure."></canvas></figure>
+      <div class="stats three" id="sigStats"></div>
+      <p class="fine">Means are held at the fitted centres; features are standardised first so "round" means the same in both directions. The straight boundaries at small σ are exactly K-means' Voronoi cells.</p>
+    </div>
+  </div>
+</section>
+
+<!-- 5 -->
+<section class="lesson wrap" id="pitfalls">
+  <div class="section-head">
+    <span class="eyebrow">5 · PITFALLS  (§21.4.1.2)</span>
+    <h2>Same answer, different names, and answers that aren't the best</h2>
+    <p>Run EM from several random starts and two things show up. Both matter in practice.</p>
+  </div>
+  <div class="lab">
+    <div class="lab-top">
+      <div><span class="pill">TRY IT</span><h3>Six random restarts</h3></div>
+      <div class="ctl"><span class="ctl-l">Number of clusters K</span>
+        <div class="seg" id="rsK"><button type="button" data-v="2">2</button><button type="button" data-v="3" class="on">3</button><button type="button" data-v="4">4</button><button type="button" data-v="5">5</button></div></div>
+      <button class="btn ghost" id="rsAgain" type="button">New seeds</button>
+    </div>
+    <div class="thumbs six" id="rsThumbs"></div>
+    <p class="readout" id="rsTxt"></p>
+  </div>
+  <div class="grid two">
+    <article class="kind-card k-violet">
+      <span class="mini-label">LABEL SWITCHING (UNIDENTIFIABILITY)</span>
+      <h3>"Cluster 1" means nothing on its own</h3>
+      <p>With K = 3, every restart finds the same three groups with the <em>same</em> log-likelihood, but the colours (cluster numbers) get shuffled. The likelihood is unchanged if you permute the labels, so it has K! = 6 identical peaks. The parameters are <strong>unidentifiable</strong>.</p>
+      <p>For a single maximum-likelihood fit this is harmless: just rename. It bites in <strong>Bayesian</strong> inference. An MCMC sampler can hop between the K! modes, so averaging "the posterior mean of <b>μ</b><sub>1</sub>" across samples mixes different clusters together into meaningless averages. The fix is to only summarise <em>label-invariant</em> quantities, such as the probability that customers i and j are in the same cluster, p(z<sub>i</sub> = z<sub>j</sub> | 𝒟).</p>
+    </article>
+    <article class="kind-card k-amber">
+      <span class="mini-label">LOCAL OPTIMA</span>
+      <h3>EM climbs the nearest hill</h3>
+      <p>EM never decreases the likelihood, but it only finds a <em>local</em> maximum. Try K = 2 or K = 5 above: some starts end at a worse log-likelihood. For example, with K = 2 one run might split the commuters off and merge lunch with studiers, while another groups differently.</p>
+      <p>The standard remedy is cheap: <strong>run several restarts</strong> (often seeded with K-means++) and keep the one with the highest likelihood. A related failure is a component that collapses onto one point with variance → 0, which sends the likelihood to +∞. A small ridge added to <b>Σ</b><sub>k</sub> (or a MAP prior) prevents it. Our code adds 10<sup>−3</sup><b>I</b>.</p>
+    </article>
+  </div>
+</section>
+
+<!-- 6 -->
+<section class="lesson wrap" id="choosek">
+  <div class="section-head">
+    <span class="eyebrow">6 · HOW MANY GROUPS?  (§21.4.1.3, PIPELINE STEP 4)</span>
+    <h2>The likelihood always wants more clusters, so penalise it</h2>
+    <p>Adding a component can only help the maximised likelihood (in the extreme, one cluster per customer). So we can't pick K by likelihood alone. Murphy's answer is Bayesian model selection: compare the marginal likelihood p(𝒟 | K). It has a built-in Occam's razor but is hard to compute for mixtures. The <strong>Bayesian information criterion</strong> is its standard large-N approximation:</p>
+    <div class="math">BIC(K) = −2 log p(𝒟 | θ̂<sub>K</sub>) + D<sub>K</sub> log N
+      <span class="under">lower is better · θ̂<sub>K</sub> is the best of several EM restarts · D<sub>K</sub> counts free parameters</span></div>
+    <p>For a full-covariance Gaussian mixture in 2-D, each component has 2 mean entries and 3 covariance entries, and there are K − 1 free mixing weights, so D<sub>K</sub> = 5K + (K − 1) = 6K − 1.</p>
+  </div>
+  <div class="lab">
+    <div class="lab-top"><div><span class="pill">COMPUTED LIVE</span><h3>Fit K = 1…7 and compare</h3></div></div>
+    <div class="forest-grid">
+      <div>
+        <figure class="plot"><canvas id="bicCanvas" height="300" aria-label="Line chart of BIC against K from 1 to 7. BIC drops sharply to a minimum at K equals 3 and then rises slowly. A second line shows the negative log-likelihood decreasing steadily."></canvas>
+        <figcaption><span class="ln green"></span>BIC (lower is better) <span class="ln dash"></span>−2 log-likelihood alone (always falls) <span class="sw amber"></span>chosen K</figcaption></figure>
+      </div>
+      <div>
+        <div class="table-scroll"><table class="ctab" id="bicTable"></table></div>
+        <figure class="plot"><canvas id="bicPick" height="200" aria-label="Scatter plot of the chosen GMM fit."></canvas></figure>
+      </div>
+    </div>
+    <p class="readout" id="bicTxt"></p>
+  </div>
+  <div class="note-box">
+    <p><strong>Read it like a tradeoff.</strong> Going from K = 2 to K = 3 buys a big jump in likelihood (a real group was being merged), far more than the 6·log 200 ≈ 32-point penalty. Beyond K = 3, extra components only shave off a little misfit and don't pay their parameter cost. Other options in the book: the full marginal likelihood (via variational Bayes or MCMC), cross-validated held-out likelihood, or a non-parametric prior (Dirichlet process mixture) that lets the data choose K.</p>
+  </div>
+</section>
+
+<!-- 7 -->
+<section class="lesson wrap" id="bernoulli">
+  <div class="section-head">
+    <span class="eyebrow">7 · BASKETS: MIXTURES OF BERNOULLIS  (§21.4.2)</span>
+    <h2>Same recipe, different kind of data</h2>
+    <p>The owner also logged <em>what</em> twelve regulars usually order: six menu items, each yes (1) or no (0). Gaussians make no sense for 0/1 features. But nothing in the mixture recipe required Gaussians. Swap in a product of independent Bernoullis per cluster:</p>
+    <div class="math">p(<b>x</b><sub>n</sub> | z<sub>n</sub> = k) = ∏<sub>d=1</sub><sup>D</sup> μ<sub>kd</sub><sup>x<sub>nd</sub></sup> (1 − μ<sub>kd</sub>)<sup>1 − x<sub>nd</sub></sup>
+      <span class="under">μ<sub>kd</sub> = probability that a customer of type k orders item d</span></div>
+    <p>The E-step is the same Bayes rule with this likelihood. The M-step sets μ<sub>kd</sub> to a responsibility-weighted fraction: μ<sub>kd</sub> = Σ<sub>n</sub> r<sub>nk</sub> x<sub>nd</sub> / N<sub>k</sub>. Exact 0s and 1s would make one surprising order impossible, so we use the MAP version with a small Beta(2, 2) prior: (Σ<sub>n</sub> r<sub>nk</sub> x<sub>nd</sub> + 1) / (N<sub>k</sub> + 2). Each μ<sub>k</sub> is a "prototype basket". In the book's MNIST example, the μ<sub>k</sub> of a mixture of Bernoullis look like blurry average digits.</p>
+  </div>
+  <div class="lab">
+    <div class="lab-top"><div><span class="pill">WORKED EXAMPLE</span><h3>Twelve baskets, K = 2</h3></div></div>
+    <ol class="stepper" id="bmSteps"></ol>
+    <div class="grid two tight">
+      <div>
+        <p class="panel-h">Data and responsibilities r<sub>n1</sub> (share in cluster 1)</p>
+        <div class="table-scroll"><table class="ctab basket" id="bmTable"></table></div>
+      </div>
+      <div>
+        <p class="panel-h">Prototype baskets μ<sub>k</sub> (darker = more likely to order)</p>
+        <div class="table-scroll"><table class="ctab proto" id="bmProto"></table></div>
+        <div class="note-box" id="bmWork"></div>
+        <p class="readout" id="bmTxt"></p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 8 -->
+<section class="lesson wrap" id="spectral">
+  <div class="section-head">
+    <span class="eyebrow">8 · SPECTRAL CLUSTERING  (§21.5)</span>
+    <h2>When groups are connected, not round</h2>
+    <p>Last job: split deliveries into two routes. The addresses lie along two curved streets that wrap around a park and interlock. A customer at the tip of one street is <em>closer in straight-line distance</em> to the other street's middle than to the far end of their own street. A Gaussian mixture looks for blobs, so it cuts across the streets. What we really want is "points you can reach in small hops are in the same group". That's a statement about a <strong>graph</strong>, and spectral clustering works on that graph directly.</p>
+  </div>
+
+  <div class="grid two tight">
+    <div class="eq-card">
+      <span class="eq-ref">STEP 1 · BUILD A SIMILARITY GRAPH</span>
+      <div class="math sm">W<sub>ij</sub> = exp(−‖<b>x</b><sub>i</sub> − <b>x</b><sub>j</sub>‖² / 2σ²), &nbsp; d<sub>i</sub> = Σ<sub>j</sub> W<sub>ij</sub></div>
+      <p>Each address is a node and edges are weighted by closeness. Often only each point's k nearest neighbours are kept. σ sets what counts as "near".</p>
+      <span class="eq-ref">STEP 2 · THE GRAPH LAPLACIAN  (§21.5.2)</span>
+      <div class="math sm"><b>L</b> = <b>D</b> − <b>W</b>, &nbsp; <b>f</b><sup>T</sup><b>L</b><b>f</b> = ½ Σ<sub>ij</sub> W<sub>ij</sub>(f<sub>i</sub> − f<sub>j</sub>)²</div>
+      <p>The quadratic form is small when <b>f</b> barely changes across strong edges. If the graph splits into K disconnected pieces, the indicator vector of each piece gives <b>f</b><sup>T</sup><b>L</b><b>f</b> = 0, so <b>L</b> has exactly K zero eigenvalues and <strong>its bottom eigenvectors spell out the clusters</strong>.</p>
+    </div>
+    <div class="eq-card">
+      <span class="eq-ref">THE OBJECTIVE: NORMALISED CUT  (§21.5.1)</span>
+      <div class="math sm">Ncut(A<sub>1</sub>,…,A<sub>K</sub>) = ½ Σ<sub>k</sub> <span class="frac"><span>cut(A<sub>k</sub>, Ā<sub>k</sub>)</span><span>vol(A<sub>k</sub>)</span></span></div>
+      <p>cut(A, Ā) is the total weight of edges leaving A, and vol(A) = Σ<sub>i∈A</sub> d<sub>i</sub>. Minimising the cut alone would just chop off one lonely point. Dividing by volume asks for groups that are <em>internally well connected and weakly linked to each other</em>. Exact minimisation is NP-hard. Relaxing the 0/1 membership indicators to real numbers turns it into an eigenvector problem for a normalised Laplacian.</p>
+      <span class="eq-ref">STEP 3 · EMBED, THEN K-MEANS  (Ng–Jordan–Weiss)</span>
+      <ol class="algo">
+        <li>Take the K eigenvectors of <b>L</b><sub>sym</sub> = <b>I</b> − <b>D</b><sup>−½</sup><b>W</b><b>D</b><sup>−½</sup> with the smallest eigenvalues, as columns of <b>U</b> (N × K).</li>
+        <li>Normalise each row of <b>U</b> to unit length. Row n is the new coordinate of point n.</li>
+        <li>Run K-means on those rows, and give each original point its row's cluster.</li>
+      </ol>
+    </div>
+  </div>
+
+  <div class="lab" style="margin-top:24px">
+    <div class="lab-top"><div><span class="pill">WORKED EXAMPLE</span><h3>Six addresses, by hand</h3></div></div>
+    <p>Two triangles of neighbours (1–2–3 and 4–5–6), joined by a single weak link between 3 and 4. Slide the bridge weight and watch the second-smallest eigenvalue λ<sub>2</sub> and its eigenvector (the <strong>Fiedler vector</strong>). The signs of the Fiedler vector give the split.</p>
+    <div class="controls"><label>Bridge weight W₃₄ <b id="toyOut"></b><input type="range" id="toySlider" min="0" max="100" value="10"></label></div>
+    <div class="grid two tight">
+      <div>
+        <figure class="plot"><canvas id="toyCanvas" height="230" aria-label="A six-node graph: two triangles joined by one bridge edge. Node colour shows the sign and size of the Fiedler vector entry."></canvas>
+        <figcaption>Node colour = Fiedler vector entry (<span class="c-k1">negative</span> / <span class="c-k2">positive</span>); edge thickness = weight.</figcaption></figure>
+        <div class="stats three" id="toyStats"></div>
+      </div>
+      <div>
+        <p class="panel-h">Laplacian <b>L</b> = <b>D</b> − <b>W</b></p>
+        <div class="table-scroll"><table class="dmat" id="toyL"></table></div>
+        <p class="panel-h">Eigenvalues of <b>L</b> (smallest first), then the Fiedler vector <b>v</b><sub>2</sub> (one entry per node)</p>
+        <div class="table-scroll"><table class="dmat" id="toyEig"></table></div>
+      </div>
+    </div>
+    <p class="readout" id="toyTxt"></p>
+  </div>
+
+  <div class="lab">
+    <div class="lab-top">
+      <div><span class="pill">TRY IT  (§21.5.3)</span><h3>160 delivery addresses: GMM vs. spectral</h3></div>
+      <div class="ctl"><span class="ctl-l">Graph</span>
+        <div class="seg" id="spGraph"><button type="button" data-v="0" class="on">Fully connected</button><button type="button" data-v="8">8-nearest neighbours</button></div></div>
+    </div>
+    <div class="controls"><label>Kernel width σ (km) <b id="spOut"></b><input type="range" id="spSlider" min="5" max="120" value="25"></label></div>
+    <div class="grid three sp3">
+      <figure class="plot panel"><p class="panel-h">GMM, K = 2</p><canvas id="spGmm" height="240" aria-label="Delivery addresses coloured by a two-component Gaussian mixture. The split cuts across both curved streets."></canvas><figcaption id="spGmmCap"></figcaption></figure>
+      <figure class="plot panel"><p class="panel-h">Spectral, K = 2</p><canvas id="spRes" height="240" aria-label="Delivery addresses coloured by spectral clustering, with the strongest graph edges drawn faintly."></canvas><figcaption id="spResCap"></figcaption></figure>
+      <figure class="plot panel"><p class="panel-h">The embedding: rows of <b>U</b></p><canvas id="spEmb" height="240" aria-label="Scatter of each address's coordinates in the space of the two bottom eigenvectors. Points form two clumps when clustering works."></canvas><figcaption>Each address plotted at (u<sub>1</sub>, u<sub>2</sub>), its entries in the bottom two eigenvectors of <b>L</b><sub>sym</sub> (before row normalisation). Curved streets become two easy clumps.</figcaption></figure>
+    </div>
+    <div class="grid two tight" style="margin-top:12px">
+      <figure class="plot"><canvas id="spEig" height="150" aria-label="Bar chart of the ten smallest eigenvalues of the normalised Laplacian."></canvas>
+      <figcaption>Smallest eigenvalues of <b>L</b><sub>sym</sub>. A clear gap after the K-th is the spectral hint that K groups exist (the <strong>eigengap</strong> heuristic).</figcaption></figure>
+      <p class="readout" id="spTxt"></p>
+    </div>
+  </div>
+  <div class="note-box">
+    <p><strong>Connections (§21.5.4).</strong> <b>L</b><sub>rw</sub> = <b>I</b> − <b>D</b><sup>−1</sup><b>W</b> describes a random walk on the graph that steps to neighbours in proportion to edge weight. The normalised cut is the probability that such a walk leaves its cluster in one step, so spectral clustering looks for regions a random walker tends to stay inside. The embedding step is also closely related to kernel PCA and Laplacian eigenmaps (§20.4): spectral clustering is "embed with the graph, then run K-means where clusters are easy."</p>
+  </div>
+</section>
+
+<!-- 9 -->
+<section class="lesson wrap last" id="check">
+  <div class="section-head">
+    <span class="eyebrow">9 · RECAP AND SELF-CHECK</span>
+    <h2>The café, start to finish</h2>
+  </div>
+  <div class="table-scroll">
+    <table class="compare">
+      <thead><tr><th></th><th>Gaussian mixture (EM)</th><th>K-means</th><th>Mixture of Bernoullis</th><th>Spectral clustering</th></tr></thead>
+      <tbody>
+        <tr><th>Input</th><td>Continuous features</td><td>Continuous features</td><td>Binary features</td><td>Any similarity / graph</td></tr>
+        <tr><th>Cluster shape</th><td>Ellipses of any size and tilt</td><td>Equal round blobs (straight boundaries)</td><td>Independent per-item rates</td><td>Anything connected</td></tr>
+        <tr><th>Assignments</th><td>Soft (r<sub>nk</sub>)</td><td>Hard</td><td>Soft</td><td>Hard (K-means at the end)</td></tr>
+        <tr><th>Choosing K</th><td>BIC / marginal likelihood</td><td>Elbow, silhouette</td><td>BIC / marginal likelihood</td><td>Eigengap</td></tr>
+        <tr><th>New points</th><td>Compute r<sub>nk</sub> directly</td><td>Nearest centre</td><td>Compute r<sub>nk</sub> directly</td><td>Not directly; needs an extension</td></tr>
+        <tr><th>Cost</th><td>O(NK) per iteration (+ restarts)</td><td>O(NK) per iteration</td><td>O(NKD) per iteration</td><td>O(N³) eigensolve (less if sparse)</td></tr>
+        <tr><th>Café verdict</th><td>Arrival &amp; spend ✔</td><td>OK, but misses tilt and soft cases</td><td>Baskets ✔</td><td>Delivery routes ✔</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="grid two" style="margin-top:24px">
+    <div class="eq-card">
+      <span class="eq-ref">THE SECTION ON ONE CARD</span>
+      <ol class="recap">
+        <li>Mixture models cluster by positing a hidden type z<sub>n</sub> per point. Clustering = inferring p(z<sub>n</sub> | <b>x</b><sub>n</sub>).</li>
+        <li>EM alternates an E-step (responsibilities by Bayes' rule) and an M-step (weighted refits), and never lowers the likelihood.</li>
+        <li>K-means is the σ → 0, equal-weight, spherical special case of EM: hard assignments, straight boundaries.</li>
+        <li>Labels are arbitrary (label switching), and EM finds local optima, so use restarts and label-invariant summaries.</li>
+        <li>Pick K with a penalised score like BIC, because the raw likelihood always prefers more clusters.</li>
+        <li>Change the per-cluster distribution to fit the data type, e.g. Bernoulli for binary features.</li>
+        <li>For connected, non-convex groups, cluster a similarity graph: bottom Laplacian eigenvectors, then K-means.</li>
+      </ol>
+    </div>
+    <div class="eq-card">
+      <span class="eq-ref">STRENGTHS AND LIMITS</span>
+      <ul class="pc">
+        <li class="pro">Mixtures give probabilities, handle overlapping and differently shaped groups, and score models with a likelihood.</li>
+        <li class="pro">The same EM template works for any per-cluster distribution you can fit by weighted MLE.</li>
+        <li class="pro">Spectral clustering finds curved and interlocking groups, and needs only similarities.</li>
+        <li class="con">EM is sensitive to initialisation and can collapse a component onto one point without regularisation.</li>
+        <li class="con">Full covariances cost O(D²) parameters per cluster, which is a problem in high dimensions (tie or diagonalise them).</li>
+        <li class="con">Spectral results depend heavily on σ and the graph construction, and the eigensolve is expensive for large N.</li>
+      </ul>
+    </div>
+  </div>
+
+  <h3 class="quiz-h">Self-check</h3>
+  <div class="quiz">
+    <details><summary>In the worked example, why did customer F's responsibility for cluster 1 keep rising even though F never moved?</summary><p>Responsibilities depend on the clusters as well as the point. Over the iterations cluster 2 spread out to cover the scattered afternoon customers, and cluster 1 settled around the morning group with a tilt that points toward F. F's likelihood under cluster 1 grew relative to cluster 2. That's the E/M feedback loop at work.</p></details>
+    <details><summary>Why can't we choose K by picking the K with the highest log-likelihood?</summary><p>Because a model with more components can always do at least as well: it can copy the smaller model and use the extra component to fit some points more tightly. Likelihood rises (weakly) with K, all the way to one cluster per point. BIC adds a penalty of D<sub>K</sub> log N to account for model complexity.</p></details>
+    <details><summary>Two EM runs with K = 3 return the same log-likelihood but "cluster 1" is the commuters in one and the studiers in the other. Is something broken?</summary><p>No. That's label switching. The likelihood is invariant to permuting component labels, so both runs found the same solution under different names. Compare clusterings with label-invariant measures (e.g. the Rand index from §21.1, or co-clustering probabilities).</p></details>
+    <details><summary>What three assumptions turn GMM–EM into K-means?</summary><p>Shared spherical covariance σ²<b>I</b>, equal mixing weights π<sub>k</sub> = 1/K, and the limit σ² → 0 (or, equivalently, replacing soft responsibilities with hard argmax assignments: "hard EM").</p></details>
+    <details><summary>Why does a mixture of Bernoullis use a Beta prior (MAP) in our M-step?</summary><p>With pure MLE, if no customer in cluster k ever ordered item d, then μ<sub>kd</sub> = 0. Any future customer of type k who orders it would get probability zero under that cluster, and an exactly zero likelihood can wreck the E-step. The Beta(2,2) prior adds one pseudo-order and one pseudo-non-order, keeping every μ<sub>kd</sub> strictly between 0 and 1.</p></details>
+    <details><summary>If a graph has three connected components, what do the three smallest eigenvalues of L look like, and why?</summary><p>All three are exactly 0. Each component's indicator vector <b>1</b><sub>A</sub> gives <b>1</b><sub>A</sub><sup>T</sup><b>L</b><b>1</b><sub>A</sub> = ½ Σ W<sub>ij</sub>(f<sub>i</sub> − f<sub>j</sub>)² = 0, since no edge crosses between components. So the zero eigenspace is spanned by the three indicators, and the rows of <b>U</b> fall into three distinct points.</p></details>
+    <details><summary>In the delivery demo, why does spectral clustering fail when σ is large on the fully connected graph?</summary><p>With a wide kernel, every address is "near" every other, so the graph no longer respects the streets. Strong edges cross the gap between them, and the normalised cut is cheapest when it slices straight across, much like the GMM. The eigengap vanishes too. A kNN graph fixes this by only connecting nearby points, whatever σ is.</p></details>
+  </div>
+</section>
+</main>
+
+<footer class="foot wrap">Companion to Kevin P. Murphy, <em>Probabilistic Machine Learning: An Introduction</em> (MIT Press, 2022), §21.4–21.5. The café and all its data are made up and generated in your browser.</footer>
+</body>
+</html>
